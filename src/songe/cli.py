@@ -180,6 +180,12 @@ def parser():
         default=64,
         help="Skip individual transcript files larger than this size in MiB",
     )
+    imp.add_argument(
+        "--max-turns-per-session",
+        type=int,
+        default=300,
+        help="Cap assistant turns imported per session (0 = unlimited; prevents O(N^2) blowup on runaway loops)",
+    )
     imp.add_argument("--atif-dir", type=Path, default=None, help="Write ATIF-v1.7 + Harbor index")
     imp.add_argument("--atel-out", type=Path, default=None, help="Append Atel JSONL events")
     imp.add_argument("--dry-run", action="store_true", help="Scan without writing to disk")
@@ -1065,6 +1071,7 @@ def main(argv=None):
                 host=args.host,
                 limit=args.limit,
                 max_session_mib=args.max_session_mib,
+                max_turns_per_session=args.max_turns_per_session,
                 dry_run=args.dry_run,
                 atif_dir=args.atif_dir.expanduser() if args.atif_dir else None,
                 atel_out=args.atel_out.expanduser() if args.atel_out else None,

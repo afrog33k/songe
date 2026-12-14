@@ -117,6 +117,7 @@ def run_import(
     host: str | None = None,
     limit: int | None = None,
     max_session_mib: int = DEFAULT_MAX_MIB,
+    max_turns_per_session: int = 300,
     dry_run: bool = False,
     atif_dir: Path | None = None,
     atel_out: Path | None = None,
@@ -176,6 +177,9 @@ def run_import(
                             # Cannot emit an exchange with an empty prompt prefix
                             prefix.append(msg)
                             continue
+                        if max_turns_per_session > 0 and assistant_turn_idx >= max_turns_per_session:
+                            stats.truncated_sessions += 1
+                            break
                         stats.assistant_turns += 1
                         import_key = stable_digest(
                             [

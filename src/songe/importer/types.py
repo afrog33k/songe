@@ -42,6 +42,7 @@ class SourceStats:
     oversized_skipped: int = 0
     empty_turns: int = 0
     interrupted_turns: int = 0
+    truncated_sessions: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -55,6 +56,7 @@ class SourceStats:
             "oversized_skipped": self.oversized_skipped,
             "empty_turns": self.empty_turns,
             "interrupted_turns": self.interrupted_turns,
+            "truncated_sessions": self.truncated_sessions,
         }
 
 
