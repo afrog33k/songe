@@ -151,6 +151,39 @@ def parser():
     sleep = commands.add_parser("sleep", help="Learn now instead of waiting")
     sleep.add_argument("--now", action="store_true")
     sleep.add_argument("--dry-run", action="store_true")
+    imp = commands.add_parser(
+        "import",
+        help="Import agent session transcripts into the experience store",
+    )
+    imp.add_argument(
+        "--source",
+        action="append",
+        choices=("all", "claude", "omp", "pi", "codex", "agy", "opencode", "archive"),
+        help="Agent source(s) to import (default: all)",
+    )
+    imp.add_argument(
+        "--path",
+        action="append",
+        type=Path,
+        help="Override path(s) for the selected source (repeatable)",
+    )
+    imp.add_argument(
+        "--model",
+        default="qwen4-35b-a3b",
+        help="Target model identifier recorded on imported exchanges",
+    )
+    imp.add_argument("--host", default=None, help="Host tag for imported sessions")
+    imp.add_argument("--limit", type=int, default=None, help="Max sessions per source")
+    imp.add_argument(
+        "--max-session-mib",
+        type=int,
+        default=64,
+        help="Skip individual transcript files larger than this size in MiB",
+    )
+    imp.add_argument("--atif-dir", type=Path, default=None, help="Write ATIF-v1.7 + Harbor index")
+    imp.add_argument("--atel-out", type=Path, default=None, help="Append Atel JSONL events")
+    imp.add_argument("--dry-run", action="store_true", help="Scan without writing to disk")
+    imp.add_argument("--json", action="store_true", help="Print JSON summary")
     forget = commands.add_parser("forget", help=FORGET_HELP)
     forget.add_argument("--yes", action="store_true")
     uninstall = commands.add_parser(
@@ -1008,6 +1041,44 @@ def main(argv=None):
     try:
         if args.command == "status" and args.training is not None:
             print_training_status(root, args.training)
+            return 0
+        if args.command == "import":
+            from .importer import SOURCES, run_import
+            from .importer.readers import default_source_paths
+
+            defaults = default_source_paths()
+            chosen = args.source or ["all"]
+            if "all" in chosen:
+                source_names = list(SOURCES)
+            else:
+                source_names = list(dict.fromkeys(chosen))
+            if args.path:
+                if len(source_names) != 1:
+                    raise UsageError("--path requires a single --source")
+                source_map = {source_names[0]: [p.expanduser() for p in args.path]}
+            else:
+                source_map = {name: defaults[name] for name in source_names}
+            report = run_import(
+                data_dir=root,
+                sources=source_map,
+                model=args.model,
+                host=args.host,
+                limit=args.limit,
+                max_session_mib=args.max_session_mib,
+                dry_run=args.dry_run,
+                atif_dir=args.atif_dir.expanduser() if args.atif_dir else None,
+                atel_out=args.atel_out.expanduser() if args.atel_out else None,
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), indent=2))
+            else:
+                mode = "dry-run" if report.dry_run else "imported"
+                result(
+                    f"{mode} · {report.exchanges_written} written"
+                    f" · {report.exchanges_skipped_duplicate} duplicates"
+                    f" · {report.redaction_hits} redactions"
+                    f" · {report.parse_errors} errors"
+                )
             return 0
         config = Config.load(root)
         command = args.command
