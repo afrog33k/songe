@@ -38,11 +38,27 @@ class SongeStoreSink:
 
     def __init__(self, store: Store):
         self.store = store
+        self._pending_meta: list[tuple] = []
         with self.store.connect() as db:
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript(_IMPORT_TABLE_SQL)
             self._seen: set[str] = {
                 row[0] for row in db.execute("SELECT import_key FROM imported_exchanges")
             }
+
+    def flush(self) -> None:
+        if not self._pending_meta:
+            return
+        with self.store.connect() as db:
+            db.executemany(
+                """
+                INSERT OR IGNORE INTO imported_exchanges
+                (import_key, exchange_id, source, source_model, session_id, host, created)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._pending_meta,
+            )
+        self._pending_meta.clear()
 
     def has_key(self, import_key: str) -> bool:
         return import_key in self._seen
@@ -100,23 +116,17 @@ class SongeStoreSink:
             started=timestamp or None,
         )
         if exchange_id is not None:
-            with self.store.connect() as db:
-                db.execute(
-                    """
-                    INSERT OR IGNORE INTO imported_exchanges
-                    (import_key, exchange_id, source, source_model, session_id, host, created)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        import_key,
-                        exchange_id,
-                        source,
-                        source_model,
-                        session_id,
-                        host,
-                        timestamp or time.time(),
-                    ),
+            self._pending_meta.append(
+                (
+                    import_key,
+                    exchange_id,
+                    source,
+                    source_model,
+                    session_id,
+                    host,
+                    timestamp or time.time(),
                 )
+            )
             self._seen.add(import_key)
         return exchange_id
 

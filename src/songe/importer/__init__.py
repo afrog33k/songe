@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -217,8 +218,19 @@ def run_import(
                                     )
                         assistant_turn_idx += 1
                     prefix.append(msg)
+                if store_sink is not None:
+                    store_sink.flush()
+                if stats.sessions % 50 == 0:
+                    print(
+                        f"[songe import] {source_name}: {stats.sessions} sessions, "
+                        f"{stats.exchanges_written} written, {stats.exchanges_skipped_duplicate} dupes",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             report.parse_errors += stats.parse_errors
     finally:
+        if store_sink is not None:
+            store_sink.flush()
         if atif_sink is not None:
             atif_sink.finalize()
         if atel_sink is not None:
