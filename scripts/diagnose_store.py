@@ -183,6 +183,12 @@ def diagnose(
     total_exchanges = 0
     user_correction_turns = 0
     user_correction_by_source: Counter = Counter()
+    max_ctx_by_session: dict[tuple[str, str, str], int] = {}
+    selected_v1_steps = 0
+    selected_v1_unique_tokens = 0
+    selected_v1_total_prefill_tokens = 0
+    selected_v1_user_correction = 0
+    selected_v1_tool_error = 0
 
     # Per-session streaming buffer for bounded-memory real steps.extract() across the ENTIRE store:
     # We flush a session's exchanges to steps.extract() whenever we move to a new session or cap at 350.
@@ -206,6 +212,8 @@ def diagnose(
         nonlocal total_extracted_steps, with_hindsight, without_hindsight
         nonlocal prefix_link_failures, unlinked_steps, missing_eids_count
         nonlocal repeated_runs, repeated_steps
+        nonlocal selected_v1_steps, selected_v1_unique_tokens, selected_v1_total_prefill_tokens
+        nonlocal selected_v1_user_correction, selected_v1_tool_error
         if not cur_buf:
             return
         # Cap runaway unflushed sessions at 350 turns for step extraction so O(N^2) prefix hashing stays fast
@@ -223,6 +231,8 @@ def diagnose(
 
         prev_sig = None
         in_run = False
+        session_sel_max_ctx = 0
+        seen_actions_in_sess: set[str] = set()
         for st in ext:
             src, smodel = src_by_eid.get(st.source_id, ("unknown", "unknown"))
             if st.hindsight:
@@ -232,6 +242,20 @@ def diagnose(
             sig_name = st.signal or "none"
             signals[sig_name] += 1
             signals_by_source[src][sig_name] += 1
+
+            # EFFICIENCY.md selection check: <=32k, has hindsight, dedupe identical actions
+            st_ctx_tok = _approx_tokens(st.context)
+            act_key = json.dumps(st.action, sort_keys=True, ensure_ascii=False)
+            if st.hindsight and st_ctx_tok <= 32768 and act_key not in seen_actions_in_sess:
+                seen_actions_in_sess.add(act_key)
+                selected_v1_steps += 1
+                selected_v1_total_prefill_tokens += st_ctx_tok
+                if st_ctx_tok > session_sel_max_ctx:
+                    session_sel_max_ctx = st_ctx_tok
+                if st.signal == "user_correction":
+                    selected_v1_user_correction += 1
+                elif st.signal == "tool_error":
+                    selected_v1_tool_error += 1
 
             tcs = st.action.get("tool_calls") or []
             if tcs:
@@ -257,6 +281,7 @@ def diagnose(
                 sample_pool.append((src, smodel, _sample_record(src, smodel, st)))
             elif len(sample_pool) < 10 and st.signal == "user_correction":
                 sample_pool.append((src, smodel, _sample_record(src, smodel, st)))
+        selected_v1_unique_tokens += session_sel_max_ctx
         cur_buf.clear()
 
     for ex in store.iter_exchanges(batch=batch):
@@ -296,6 +321,8 @@ def diagnose(
             user_correction_by_source[src] += 1
 
         skey_tuple = (src, host, sid)
+        if c_tok > max_ctx_by_session.get(skey_tuple, 0):
+            max_ctx_by_session[skey_tuple] = c_tok
         if cur_session_key is not None and skey_tuple != cur_session_key:
             _flush_session()
         cur_session_key = skey_tuple
@@ -328,10 +355,14 @@ def diagnose(
         f"- **`user_correction` steps (from `songe.steps.extract`):** **{signals.get('user_correction', 0):,}** (user-correction turns seen: {user_correction_turns:,})",
         f"- **Redaction audit (`parts` table, {parts_total:,} deduplicated parts):** **{parts_redacted_markers:,}** `[REDACTED]` markers across {parts_redacted_rows:,} parts · **{parts_raw_leaks:,}** raw secret pattern matches (`sk-`/`ghp_`/`AKIA`/`PEM`/`xox`/`hf_`)",
         "",
-        "## V1 Training Plan Note (Pending Ronald's Review)",
+        "## V1 Training & Efficiency Budget (`EFFICIENCY.md` · Pending Ronald's Review)",
         "",
+        "- **Target model (hard rule):** `qwen4-35b-a3b` only (`/v1/models` verified before every run).",
         "- `songe` already skips steps over `max_sequence` (`OversizedStep`) and already has a `user_correction` signal.",
-        f"- **v1 plan:** calibrate `max_sequence` to **32k** on `zeus` (192 GB M2 Ultra) and train on the **{fit_32k:,}** exchanges ({100.0 * fit_32k / max(1, n_ctx):.1f}%) that fit within 32k tokens.",
+        f"- **Full-store prefill vs unique tokens:** total naive prefill = **{sum(ctx_tokens):,}** tok vs unique conversation tokens = **{sum(max_ctx_by_session.values()):,}** tok (**{sum(ctx_tokens) / max(1, sum(max_ctx_by_session.values())):.1f}x** KV/prompt-cache reuse factor when conversation-ordered).",
+        f"- **Selected v1 slice (<=32k, has hindsight, deduped identical actions):** **{selected_v1_steps:,}** steps (`user_correction`: **{selected_v1_user_correction:,}**, `tool_error`: **{selected_v1_tool_error:,}**).",
+        f"- **Selected v1 prefill vs unique tokens:** total = **{selected_v1_total_prefill_tokens:,}** tok vs unique = **{selected_v1_unique_tokens:,}** tok (**{selected_v1_total_prefill_tokens / max(1, selected_v1_unique_tokens):.1f}x** reuse factor; pre-tokenized on `z840`, streamed as zstd shards to `zeus` NVMe; review pass conversation-ordered on `odin` R9700s).",
+        f"- **Exchanges fitting <=32k overall:** **{fit_32k:,}** ({100.0 * fit_32k / max(1, n_ctx):.1f}%).",
         "- **NO fine-tuning until Ronald reviews FINAL `DIAGNOSIS.md`.**",
         "",
         "## 1. Per-Source Coverage, Volume, Redactions & Hygiene",
