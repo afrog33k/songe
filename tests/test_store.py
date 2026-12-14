@@ -253,3 +253,22 @@ def test_change_mark_moves_with_every_commit(tmp_path):
     # A reopened watcher never repeats an earlier connection's mark.
     close_connections()
     assert change_mark(store.path) not in {first, second, third}
+
+
+def test_iter_exchanges_pages_match_exchanges_in_order(store):
+    # Same created time for several rows: the (created,id) keyset must not
+    # skip or repeat rows that share a timestamp across a page boundary.
+    history = [{"role": "user", "content": "start"}]
+    for n in range(23):
+        history = history + [{"role": "assistant", "content": f"turn {n}"}]
+        store.record("/v1/chat/completions", {"messages": history}, {"n": n},
+                     started=1000 + n // 5)
+    whole = store.exchanges()
+    assert len(whole) == 23
+    for batch in (1, 4, 5, 7, 23, 50):
+        assert list(store.iter_exchanges(batch=batch)) == whole
+    assert [e["response"]["n"] for e in whole] == list(range(23))
+
+
+def test_iter_exchanges_empty_store(store):
+    assert list(store.iter_exchanges()) == []

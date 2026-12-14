@@ -548,18 +548,42 @@ class Store:
             return cur.lastrowid
 
     def exchanges(self):
-        with self.connect() as db, parts.snapshot(db):
-            cache = {}
-            return [
-                {k: v for k, v in dict(r).items() if k != "refs"}
-                | {
-                    "request": parts.request(db, r, cache),
-                    "response": json.loads(r["response"]),
-                }
-                for r in db.execute(
-                    "SELECT * FROM exchanges ORDER BY created,id"
-                ).fetchall()
-            ]
+        return list(self.iter_exchanges())
+
+    def iter_exchanges(self, batch=256):
+        """Every recorded exchange, oldest first, in bounded memory.
+
+        exchanges() materialises the whole store at once; on a backfilled
+        archive (hundreds of thousands of agent turns with long shared
+        prefixes) that is tens of GiB. This walks the same rows in keyset
+        pages of `batch`, each page read inside its own snapshot, with the
+        parts cache dropped between pages, so memory follows one page."""
+        last = None
+        while True:
+            with self.connect() as db, parts.snapshot(db):
+                if last is None:
+                    rows = db.execute(
+                        "SELECT * FROM exchanges ORDER BY created,id LIMIT ?", (batch,)
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        "SELECT * FROM exchanges WHERE (created,id) > (?,?)"
+                        " ORDER BY created,id LIMIT ?",
+                        (*last, batch),
+                    ).fetchall()
+                cache = {}
+                page = [
+                    {k: v for k, v in dict(r).items() if k != "refs"}
+                    | {
+                        "request": parts.request(db, r, cache),
+                        "response": json.loads(r["response"]),
+                    }
+                    for r in rows
+                ]
+            yield from page
+            if len(rows) < batch:
+                return
+            last = (rows[-1]["created"], rows[-1]["id"])
 
     def version(self, key=None):
         key = key or self.get("current")
