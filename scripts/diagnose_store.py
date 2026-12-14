@@ -147,7 +147,7 @@ def diagnose(
                 WHERE source = ?
                 GROUP BY host, session_id
                 HAVING n <= 350
-                ORDER BY n DESC
+                ORDER BY RANDOM()
                 LIMIT ?
                 """,
                 (src, per_src_quota),
