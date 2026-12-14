@@ -111,7 +111,9 @@ def redact_with_count(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
-def _json_schema_type(val: Any) -> str:
+def _json_schema_type(val: Any) -> str | None:
+    if val is None:
+        return None
     if isinstance(val, bool):
         return "boolean"
     if isinstance(val, int):
@@ -154,7 +156,12 @@ def synthesize_tool_schemas(messages: list[dict[str, Any]]) -> list[dict[str, An
             if isinstance(parsed, dict):
                 for key, val in parsed.items():
                     if isinstance(key, str):
-                        entry.setdefault(key, set()).add(_json_schema_type(val))
+                        t = _json_schema_type(val)
+                        s = entry.setdefault(key, set())
+                        if t is not None:
+                            s.add(t)
+                        else:
+                            s.add("null")
 
     tools = []
     for name in sorted(props_by_tool):

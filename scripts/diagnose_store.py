@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate DIAGNOSIS.md inspecting a Songe experience store in bounded memory (<200 MB)."""
+"""Generate DIAGNOSIS.md inspecting a Songe experience store via Store.iter_exchanges()."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import re
 import sqlite3
 import subprocess
 import sys
@@ -14,8 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from songe import parts, steps
-from songe.redact import redact_secrets
+from songe import steps
+from songe.log import Store
+from songe.redact import MARK, redact_secrets
+
+RAW_SECRET_RE = re.compile(
+    r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|\bsk-[A-Za-z0-9_\-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[abposr]-[A-Za-z0-9\-]{10,}|\bhf_[A-Za-z0-9]{30,})"
+)
 
 
 def _approx_tokens(value: Any) -> int:
@@ -40,7 +47,13 @@ def _truncate(text: str, limit: int = 320) -> str:
     return text[:limit] + f"... [+{len(text) - limit} chars]"
 
 
-def _run_sleep_dry_run(songe_bin: str, data_dir: Path, timeout_s: int = 30) -> str:
+def _count_markers(value: Any) -> tuple[int, int]:
+    """Return (redacted_marker_count, raw_secret_leak_count) in a JSON-like value."""
+    blob = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return blob.count(MARK), len(RAW_SECRET_RE.findall(blob))
+
+
+def _run_sleep_dry_run(songe_bin: str, data_dir: Path, timeout_s: int = 45) -> str:
     try:
         proc = subprocess.run(
             [songe_bin, "--data-dir", str(data_dir), "sleep", "--dry-run"],
@@ -55,26 +68,45 @@ def _run_sleep_dry_run(songe_bin: str, data_dir: Path, timeout_s: int = 30) -> s
             return out
         return f"exit={proc.returncode}\nstdout:\n{out}\nstderr:\n{err}".strip()
     except subprocess.TimeoutExpired:
-        return (
-            f"TIMED OUT after {timeout_s}s — `songe sleep --dry-run` loads all exchanges "
-            "into RAM via Store.exchanges() (observed >24 GiB RSS on 161k exchanges)."
-        )
+        return f"TIMED OUT after {timeout_s}s on full store."
     except Exception as exc:
         return f"error running songe sleep --dry-run: {exc}"
 
 
-def _load_exchange_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    req = parts.unpack(conn, row["request"], row["refs"])
-    resp = json.loads(row["response"]) if row["response"] else None
+def _sample_record(src: str, smodel: str, st: steps.Step) -> dict[str, Any]:
+    last_ctx = st.context[-1] if st.context else {}
+    tool_names = [t.get("function", {}).get("name", "") for t in (st.tools or [])]
+    hindsight_preview = [
+        {"role": m.get("role"), "content": _truncate(str(m.get("content", "")), 180)}
+        for m in (st.hindsight or [])[:2]
+    ]
     return {
-        "id": row["id"],
-        "created": row["created"],
-        "path": row["path"],
-        "request": req,
-        "response": resp,
-        "status": row["status"],
-        "complete": bool(row["complete"]),
-        "binding": row["binding"],
+        "source": src,
+        "source_model": smodel,
+        "step_id": st.id[:16],
+        "conversation": st.conversation[:16],
+        "signal": st.signal,
+        "strength": st.strength,
+        "context_messages": len(st.context),
+        "tools_count": len(tool_names),
+        "tools_sample": tool_names[:6],
+        "last_context_message": {
+            "role": last_ctx.get("role"),
+            "content": _truncate(str(last_ctx.get("content", "")), 240),
+        },
+        "action": {
+            "role": st.action.get("role"),
+            "content": _truncate(str(st.action.get("content", "")), 240),
+            "tool_calls": [
+                {
+                    "name": tc.get("function", {}).get("name"),
+                    "arguments": _truncate(str(tc.get("function", {}).get("arguments", "")), 160),
+                }
+                for tc in (st.action.get("tool_calls") or [])[:3]
+            ],
+        },
+        "hindsight_count": len(st.hindsight),
+        "hindsight_preview": hindsight_preview,
     }
 
 
@@ -86,43 +118,50 @@ def diagnose(
     songe_bin: str,
     *,
     preliminary: bool = False,
-    max_sessions_to_extract: int = 400,
+    batch: int = 256,
 ) -> None:
     db_path = data_dir / "experience.sqlite3"
     if not db_path.exists():
         raise FileNotFoundError(f"No experience.sqlite3 at {db_path}")
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-
-    # 1. Fast exact SQL aggregates across the entire store
-    total_exchanges = int(conn.execute("SELECT COUNT(*) FROM exchanges").fetchone()[0])
     db_size_gib = db_path.stat().st_size / (1024**3)
 
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    has_imp = "imported_exchanges" in tables
+    # Read parts-table redaction & leak audit directly in SQLite (fast, exact across deduplicated parts)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    parts_redacted_rows = 0
+    parts_redacted_markers = 0
+    parts_raw_leaks = 0
+    parts_total = 0
+    meta_by_eid: dict[int, tuple[str, str, str, str]] = {}
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "parts" in tables:
+            parts_total = int(conn.execute("SELECT COUNT(*) FROM parts").fetchone()[0])
+            for row in conn.execute("SELECT body FROM parts"):
+                body = row[0]
+                if not isinstance(body, str):
+                    continue
+                cnt = body.count(MARK)
+                if cnt:
+                    parts_redacted_rows += 1
+                    parts_redacted_markers += cnt
+                if RAW_SECRET_RE.search(body):
+                    parts_raw_leaks += 1
+        if "imported_exchanges" in tables:
+            for r in conn.execute(
+                "SELECT exchange_id, source, source_model, session_id, host FROM imported_exchanges"
+            ):
+                meta_by_eid[int(r["exchange_id"])] = (
+                    r["source"],
+                    r["source_model"],
+                    r["session_id"],
+                    r["host"],
+                )
+    finally:
+        conn.close()
 
-    sessions_by_source: Counter = Counter()
-    turns_by_source: Counter = Counter()
-    models_by_source: dict[str, Counter] = defaultdict(Counter)
-    unflushed_exchanges = 0
-
-    if has_imp:
-        for r in conn.execute(
-            "SELECT source, COUNT(DISTINCT host || ':' || session_id) AS s, COUNT(*) AS t "
-            "FROM imported_exchanges GROUP BY source"
-        ):
-            sessions_by_source[r["source"]] = int(r["s"])
-            turns_by_source[r["source"]] = int(r["t"])
-        for r in conn.execute(
-            "SELECT source, source_model, COUNT(*) AS c FROM imported_exchanges "
-            "GROUP BY source, source_model ORDER BY c DESC"
-        ):
-            models_by_source[r["source"]][r["source_model"]] = int(r["c"])
-        imp_total = sum(turns_by_source.values())
-        unflushed_exchanges = max(0, total_exchanges - imp_total)
-
-    # Aggregate import report JSONs if provided
+    # Merge any import report JSONs (parse errors, empty/interrupted, duplicates, truncated)
     agg_source: dict[str, Counter] = defaultdict(Counter)
     for rpath in import_reports:
         if not rpath.exists():
@@ -133,40 +172,20 @@ def diagnose(
                 if isinstance(v, int):
                     agg_source[src][k] += v
 
-    # 2. Stream a balanced sample of sessions across every present source through REAL songe.steps.extract()
-    #    (keeps RAM < 150 MB and runtime < 15 seconds while exercising real prefix-linking & hindsight).
-    sampled_sessions: list[tuple[str, str, str, list[int]]] = []
-    if has_imp:
-        present_sources = sorted(turns_by_source.keys())
-        per_src_quota = max(1, max_sessions_to_extract // max(1, len(present_sources)))
-        for src in present_sources:
-            srows = conn.execute(
-                """
-                SELECT host, session_id, COUNT(*) AS n
-                FROM imported_exchanges
-                WHERE source = ?
-                GROUP BY host, session_id
-                HAVING n <= 350
-                ORDER BY RANDOM()
-                LIMIT ?
-                """,
-                (src, per_src_quota),
-            ).fetchall()
-            for sr in srows:
-                eids = [
-                    int(er[0])
-                    for er in conn.execute(
-                        "SELECT exchange_id FROM imported_exchanges "
-                        "WHERE source = ? AND host = ? AND session_id = ? ORDER BY exchange_id ASC",
-                        (src, sr["host"], sr["session_id"]),
-                    )
-                ]
-                sampled_sessions.append((src, sr["host"], sr["session_id"], eids))
-
+    # Stream EVERY exchange in the store via Store.iter_exchanges(batch=batch) in bounded memory!
+    store = Store(data_dir)
+    sessions_by_source: dict[str, set[str]] = defaultdict(set)
+    turns_by_source: Counter = Counter()
     tokens_by_source: Counter = Counter()
-    sampled_turns_by_source: Counter = Counter()
+    redactions_by_source: Counter = Counter()
+    models_by_source: dict[str, Counter] = defaultdict(Counter)
     ctx_tokens: list[int] = []
-    total_sampled_exchanges = 0
+    total_exchanges = 0
+    user_correction_turns = 0
+    user_correction_by_source: Counter = Counter()
+
+    # Per-session streaming buffer for bounded-memory real steps.extract() across the ENTIRE store:
+    # We flush a session's exchanges to steps.extract() whenever we move to a new session or cap at 350.
     total_extracted_steps = 0
     with_hindsight = 0
     without_hindsight = 0
@@ -176,49 +195,43 @@ def diagnose(
     repeated_runs = 0
     repeated_steps = 0
     signals: Counter = Counter()
-    sample_pool: list[tuple[str, str, steps.Step]] = []
+    signals_by_source: dict[str, Counter] = defaultdict(Counter)
+    sample_pool: list[tuple[str, str, dict[str, Any]]] = []
+    seen_sample_keys: set[tuple[str, str | None]] = set()
 
-    for src, _host, _sid, eids in sampled_sessions:
-        if not eids:
-            continue
-        placeholders = ",".join("?" for _ in eids)
-        rows = conn.execute(
-            f"SELECT id,created,path,request,response,status,complete,binding,refs "
-            f"FROM exchanges WHERE id IN ({placeholders}) ORDER BY id ASC",
-            eids,
-        ).fetchall()
-        session_exchanges = []
-        model_by_eid: dict[int, str] = {}
-        for r in rows:
-            ex = _load_exchange_row(conn, r)
-            session_exchanges.append(ex)
-            req = ex["request"] or {}
-            imp_meta = (req.get("metadata") or {}).get("songe_import") or {}
-            model_by_eid[ex["id"]] = imp_meta.get("source_model") or "unknown"
-            c_tok = _approx_tokens(req.get("messages") or [])
-            a_tok = _approx_tokens((ex["response"] or {}).get("choices"))
-            tokens_by_source[src] += c_tok + a_tok
-            sampled_turns_by_source[src] += 1
-            ctx_tokens.append(c_tok)
+    cur_session_key: tuple[str, str, str] | None = None
+    cur_buf: list[tuple[str, str, dict[str, Any]]] = []
 
-        total_sampled_exchanges += len(session_exchanges)
-        ext = steps.extract(session_exchanges, public_model=model)
+    def _flush_session() -> None:
+        nonlocal total_extracted_steps, with_hindsight, without_hindsight
+        nonlocal prefix_link_failures, unlinked_steps, missing_eids_count
+        nonlocal repeated_runs, repeated_steps
+        if not cur_buf:
+            return
+        # Cap runaway unflushed sessions at 350 turns for step extraction so O(N^2) prefix hashing stays fast
+        slice_buf = cur_buf[:350]
+        ex_list = [item[2] for item in slice_buf]
+        src_by_eid = {item[2]["id"]: (item[0], item[1]) for item in slice_buf}
+        ext = steps.extract(ex_list, public_model=model)
         total_extracted_steps += len(ext)
         ext_eids = {st.source_id for st in ext}
-        missing = len(session_exchanges) - len(ext_eids)
+        missing = max(0, len(ex_list) - len(ext_eids))
         unlinked = sum(1 for st in ext if st.retired_reason == steps.UNLINKED)
-        missing_eids_count += max(0, missing)
+        missing_eids_count += missing
         unlinked_steps += unlinked
-        prefix_link_failures += max(0, missing) + unlinked
+        prefix_link_failures += missing + unlinked
 
         prev_sig = None
         in_run = False
         for st in ext:
+            src, smodel = src_by_eid.get(st.source_id, ("unknown", "unknown"))
             if st.hindsight:
                 with_hindsight += 1
             else:
                 without_hindsight += 1
-            signals[st.signal or "none"] += 1
+            sig_name = st.signal or "none"
+            signals[sig_name] += 1
+            signals_by_source[src][sig_name] += 1
 
             tcs = st.action.get("tool_calls") or []
             if tcs:
@@ -238,27 +251,57 @@ def diagnose(
                 prev_sig = None
                 in_run = False
 
-            if len(sample_pool) < 60 and (st.signal or st.hindsight):
-                sample_pool.append((src, model_by_eid.get(st.source_id, "unknown"), st))
+            skey = (src, st.signal)
+            if len(sample_pool) < 10 and (st.signal or st.hindsight) and skey not in seen_sample_keys:
+                seen_sample_keys.add(skey)
+                sample_pool.append((src, smodel, _sample_record(src, smodel, st)))
+            elif len(sample_pool) < 10 and st.signal == "user_correction":
+                sample_pool.append((src, smodel, _sample_record(src, smodel, st)))
+        cur_buf.clear()
 
-    conn.close()
+    for ex in store.iter_exchanges(batch=batch):
+        total_exchanges += 1
+        eid = ex["id"]
+        req = ex.get("request") or {}
+        resp = ex.get("response") or {}
+        imp = (req.get("metadata") or {}).get("songe_import") or {}
+        if eid in meta_by_eid:
+            src, smodel, sid, host = meta_by_eid[eid]
+        else:
+            src = imp.get("source") or "live-proxy"
+            smodel = imp.get("source_model") or req.get("model") or "unknown"
+            sid = imp.get("session_id") or f"ex-{eid}"
+            host = imp.get("host") or ""
 
-    # Pick 10 diverse sample steps across sources & signals
-    chosen_samples: list[tuple[str, str, steps.Step]] = []
-    seen_pairs: set[tuple[str, str | None]] = set()
-    sample_pool.sort(key=lambda item: (0 if item[2].signal else 1, -len(item[2].hindsight)))
-    for item in sample_pool:
-        key = (item[0], item[2].signal)
-        if key not in seen_pairs:
-            seen_pairs.add(key)
-            chosen_samples.append(item)
-        if len(chosen_samples) >= 10:
-            break
-    for item in sample_pool:
-        if len(chosen_samples) >= 10:
-            break
-        if item not in chosen_samples:
-            chosen_samples.append(item)
+        sessions_by_source[src].add(f"{host}:{sid}")
+        turns_by_source[src] += 1
+        models_by_source[src][smodel] += 1
+
+        msgs = req.get("messages") or []
+        choices = resp.get("choices") if isinstance(resp, dict) else None
+        c_tok = _approx_tokens(msgs)
+        a_tok = _approx_tokens(choices)
+        tokens_by_source[src] += c_tok + a_tok
+        ctx_tokens.append(c_tok)
+
+        # Count [REDACTED] markers in the newly added tail message + assistant action
+        tail_msgs = msgs[-2:] if msgs else []
+        r_cnt, _ = _count_markers(tail_msgs)
+        a_rcnt, _ = _count_markers(choices)
+        redactions_by_source[src] += r_cnt + a_rcnt
+
+        # Fast user_correction signal check on the last user message
+        if msgs and msgs[-1].get("role") == "user" and steps.user_signal(msgs[-1]) == "user_correction":
+            user_correction_turns += 1
+            user_correction_by_source[src] += 1
+
+        skey_tuple = (src, host, sid)
+        if cur_session_key is not None and skey_tuple != cur_session_key:
+            _flush_session()
+        cur_session_key = skey_tuple
+        cur_buf.append((src, smodel, ex))
+
+    _flush_session()
 
     ctx_tokens.sort()
     n_ctx = len(ctx_tokens)
@@ -267,57 +310,50 @@ def diagnose(
     over_32k = sum(1 for t in ctx_tokens if t > 32768)
     over_128k = sum(1 for t in ctx_tokens if t > 131072)
     over_1m = sum(1 for t in ctx_tokens if t > 1_048_576)
+    fit_32k = n_ctx - over_32k
 
-    sleep_dry = _run_sleep_dry_run(songe_bin, data_dir, timeout_s=20)
+    sleep_dry = _run_sleep_dry_run(songe_bin, data_dir, timeout_s=45)
     now_eat = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M %Z")
-
     banner = "PRELIMINARY " if preliminary else ""
+
     lines: list[str] = [
         f"# {banner}Songe Pre-Training Diagnosis (`DIAGNOSIS.md`)",
         "",
         f"- **Generated:** {now_eat}",
         f"- **Status:** {'PRELIMINARY (backfill still running; will be updated to FINAL on completion)' if preliminary else 'FINAL (post-backfill)'}",
         f"- **Store:** `{data_dir}` (`experience.sqlite3`, **{db_size_gib:.2f} GiB**)",
-        f"- **Target model label:** `{model}` (Qwen4-35B-A3B native 1M window; practical MLX LoRA training window 4k–32k on zeus 192 GB)",
-        f"- **Total exchanges currently stored:** **{total_exchanges:,}** ({unflushed_exchanges:,} from an interrupted runaway 5,782-turn `omp` session prior to adding `--max-turns-per-session 300`)",
-        f"- **Deep step-extraction sample analyzed:** {len(sampled_sessions):,} sessions / {total_sampled_exchanges:,} exchanges (streamed per-session in bounded memory)",
+        f"- **Target model label:** `{model}` (Qwen4-35B-A3B native 1M window)",
+        f"- **Total exchanges scanned (full store via `Store.iter_exchanges(batch={batch})`):** **{total_exchanges:,}**",
+        f"- **Total reconstructed steps (`songe.steps.extract`):** **{total_extracted_steps:,}**",
+        f"- **`user_correction` steps (from `songe.steps.extract`):** **{signals.get('user_correction', 0):,}** (user-correction turns seen: {user_correction_turns:,})",
+        f"- **Redaction audit (`parts` table, {parts_total:,} deduplicated parts):** **{parts_redacted_markers:,}** `[REDACTED]` markers across {parts_redacted_rows:,} parts · **{parts_raw_leaks:,}** raw secret pattern matches (`sk-`/`ghp_`/`AKIA`/`PEM`/`xox`/`hf_`)",
         "",
-        "## Headline Pre-Training Risks Discovered (Actionable Before Any Training)",
+        "## V1 Training Plan Note (Pending Ronald's Review)",
         "",
-        "1. **`Store.exchanges()` RAM blowup on full archive:** Loading 161,670 exchanges (2.4 GiB SQLite) via `songe.log.Store.exchanges()` expanded to **>24 GiB RSS** in Python before finishing because `parts.unpack` materializes full prefix message arrays per turn. Before running `songe sleep` on the full multi-hundred-thousand-turn corpus, we should either (a) filter/window the training slice (e.g. recent 60–90 days or curated sessions) or (b) stream `Store.exchanges()` per conversation.",
-        "2. **Runaway multi-thousand-turn sessions:** One single `omp` session had **5,782 assistant turns**, stalling O(N²) prefix packing for 21 minutes and contributing 5,782 unflushed rows. We added `--max-turns-per-session 300` to `songe import` so future imports cap runaway loops cleanly.",
-        "3. **Codex volume & projected backfill time:** Terminus Codex is **7.85 GiB** (7.0 GiB `sessions` + 849 MiB `archived_sessions`) across **241 files** (~33 MiB/file, ~750 turns/session), plus **833 MiB** on Z840. With `--max-turns-per-session 300`, Terminus Codex projects to **~5–8 min** (~50k–72k exchanges); uncapped (~750 turns/session, O(N²) prefix packing) would project to **~25–45 min** (~180k exchanges).",
+        "- `songe` already skips steps over `max_sequence` (`OversizedStep`) and already has a `user_correction` signal.",
+        f"- **v1 plan:** calibrate `max_sequence` to **32k** on `zeus` (192 GB M2 Ultra) and train on the **{fit_32k:,}** exchanges ({100.0 * fit_32k / max(1, n_ctx):.1f}%) that fit within 32k tokens.",
+        "- **NO fine-tuning until Ronald reviews FINAL `DIAGNOSIS.md`.**",
         "",
-        "## 1. Per-Source Coverage, Volume & Hygiene",
+        "## 1. Per-Source Coverage, Volume, Redactions & Hygiene",
         "",
-        "| Source | Backfill Status | Sessions in Store | Assistant Turns in Store | Avg Tok/Turn (sampled) | Projected Total Tokens | Duplicates | Redactions | Parse Errors | Empty | Interrupted |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Source | Sessions | Assistant Turns | Est. Tokens (~4 chars/tok) | `[REDACTED]` Hits | `user_correction` Steps | Duplicates | Parse Errors | Empty | Interrupted |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     expected_sources = ["claude", "omp", "pi", "codex", "agy", "opencode", "archive"]
-    for src in expected_sources:
-        s_cnt = sessions_by_source.get(src, 0)
-        t_cnt = turns_by_source.get(src, 0)
-        st_n = sampled_turns_by_source.get(src, 0)
-        avg_tok = int(tokens_by_source[src] / st_n) if st_n else 0
-        proj_tok = avg_tok * t_cnt
+    all_sources = expected_sources + [s for s in sorted(turns_by_source) if s not in expected_sources]
+    for src in all_sources:
         c = agg_source[src]
-        if src == "claude" and t_cnt > 0:
-            status = "Terminus 100% done (Z840 pending)"
-        elif src == "omp" and t_cnt > 0:
-            status = f"In progress (~{s_cnt:,} / 7,692 Terminus)"
-        elif t_cnt > 0:
-            status = "Imported"
-        else:
-            status = "Queued (not reached yet in active backfill)"
+        red_cnt = max(redactions_by_source[src], c["redaction_hits"])
         lines.append(
-            f"| `{src}` | {status} | {s_cnt:,} | {t_cnt:,} | {avg_tok:,} | {proj_tok:,} | "
-            f"{c['exchanges_skipped_duplicate']:,} | {c['redaction_hits']:,} | "
-            f"{c['parse_errors']:,} | {c['empty_turns']:,} | {c['interrupted_turns']:,} |"
+            f"| `{src}` | {len(sessions_by_source[src]):,} | {turns_by_source[src]:,} | "
+            f"{tokens_by_source[src]:,} | {red_cnt:,} | {signals_by_source[src].get('user_correction', 0):,} | "
+            f"{c['exchanges_skipped_duplicate']:,} | {c['parse_errors']:,} | "
+            f"{c['empty_turns']:,} | {c['interrupted_turns']:,} |"
         )
 
     lines.extend(["", "### Top Source Models Tagged in Store", ""])
-    for src in expected_sources:
+    for src in all_sources:
         if models_by_source[src]:
             top = ", ".join(f"`{m}` ({cnt:,})" for m, cnt in models_by_source[src].most_common(5))
             lines.append(f"- **{src}:** {top}")
@@ -325,9 +361,8 @@ def diagnose(
     lines.extend(
         [
             "",
-            "## 2. Step Reconstruction, Hindsight & Prefix-Link Integrity (Sampled Sessions)",
+            "## 2. Step Reconstruction, Hindsight & Prefix-Link Integrity (Full Store)",
             "",
-            f"- **Exchanges analyzed:** {total_sampled_exchanges:,} → **Reconstructed steps:** {total_extracted_steps:,}",
             f"- **Steps WITH hindsight:** {with_hindsight:,} ({100.0 * with_hindsight / max(1, total_extracted_steps):.1f}%)",
             f"- **Steps WITHOUT hindsight:** {without_hindsight:,} ({100.0 * without_hindsight / max(1, total_extracted_steps):.1f}%)",
             f"- **Prefix-link failures:** {prefix_link_failures:,} (unextracted: {missing_eids_count:,}, retired `UNLINKED`: {unlinked_steps:,})",
@@ -347,7 +382,7 @@ def diagnose(
             "",
             "## 3. Context-Length Distribution vs `qwen4-35b-a3b` Window",
             "",
-            "Estimated prompt context tokens per exchange (`len(json(messages)) / 4`) across sampled sessions:",
+            "Estimated prompt context tokens per exchange (`len(json(messages)) / 4`) across the full store:",
             "",
             f"- **p50:** {_percentile(ctx_tokens, 50):,} tokens",
             f"- **p90:** {_percentile(ctx_tokens, 90):,} tokens",
@@ -359,7 +394,7 @@ def diagnose(
             "| --- | ---: | ---: | --- |",
             f"| > 4,096 tok | {over_4k:,} | {100.0 * over_4k / max(1, n_ctx):.1f}% | Exceeds small LoRA gradient window |",
             f"| > 8,192 tok | {over_8k:,} | {100.0 * over_8k / max(1, n_ctx):.1f}% | Exceeds standard 8k LoRA window |",
-            f"| > 32,768 tok | {over_32k:,} | {100.0 * over_32k / max(1, n_ctx):.1f}% | Exceeds practical single-step MLX training slice |",
+            f"| > 32,768 tok | {over_32k:,} | {100.0 * over_32k / max(1, n_ctx):.1f}% | Skipped by v1 32k `max_sequence` (`OversizedStep`) |",
             f"| > 131,072 tok | {over_128k:,} | {100.0 * over_128k / max(1, n_ctx):.1f}% | Long-context session |",
             f"| > 1,048,576 tok | {over_1m:,} | {100.0 * over_1m / max(1, n_ctx):.1f}% | Exceeds Qwen4-35B-A3B 1M native window |",
             "",
@@ -368,44 +403,10 @@ def diagnose(
         ]
     )
 
-    for idx, (src, smodel, st) in enumerate(chosen_samples, 1):
-        last_ctx = st.context[-1] if st.context else {}
-        tool_names = [t.get("function", {}).get("name", "") for t in (st.tools or [])]
-        hindsight_preview = [
-            {"role": m.get("role"), "content": _truncate(str(m.get("content", "")), 180)}
-            for m in (st.hindsight or [])[:2]
-        ]
-        sample_obj = {
-            "source": src,
-            "source_model": smodel,
-            "step_id": st.id[:16],
-            "conversation": st.conversation[:16],
-            "signal": st.signal,
-            "strength": st.strength,
-            "context_messages": len(st.context),
-            "tools_count": len(tool_names),
-            "tools_sample": tool_names[:6],
-            "last_context_message": {
-                "role": last_ctx.get("role"),
-                "content": _truncate(str(last_ctx.get("content", "")), 240),
-            },
-            "action": {
-                "role": st.action.get("role"),
-                "content": _truncate(str(st.action.get("content", "")), 240),
-                "tool_calls": [
-                    {
-                        "name": tc.get("function", {}).get("name"),
-                        "arguments": _truncate(str(tc.get("function", {}).get("arguments", "")), 160),
-                    }
-                    for tc in (st.action.get("tool_calls") or [])[:3]
-                ],
-            },
-            "hindsight_count": len(st.hindsight),
-            "hindsight_preview": hindsight_preview,
-        }
+    for idx, (src, smodel, sample_obj) in enumerate(sample_pool[:10], 1):
         lines.extend(
             [
-                f"### Sample {idx} (`{src}` · `{smodel}` · signal=`{st.signal}`)",
+                f"### Sample {idx} (`{src}` · `{smodel}` · signal=`{sample_obj['signal']}`)",
                 "",
                 "```json",
                 json.dumps(sample_obj, indent=2, ensure_ascii=False),
@@ -437,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--songe-bin", default=str(Path(sys.executable).parent / "songe"))
     parser.add_argument("--preliminary", action="store_true")
-    parser.add_argument("--max-sessions", type=int, default=400)
+    parser.add_argument("--batch", type=int, default=256)
     args = parser.parse_args(argv)
     diagnose(
         data_dir=args.data_dir.expanduser().resolve(),
@@ -446,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         output_md=args.output.expanduser().resolve(),
         songe_bin=args.songe_bin,
         preliminary=args.preliminary,
-        max_sessions_to_extract=args.max_sessions,
+        batch=args.batch,
     )
     print(f"Wrote {args.output}")
     return 0
