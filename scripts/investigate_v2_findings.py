@@ -30,9 +30,40 @@ def main() -> int:
     parser.add_argument("--only-secret", action="store_true")
     parser.add_argument("--only-unextracted", action="store_true")
     parser.add_argument("--redact-part-id", type=int, default=None)
+    parser.add_argument("--inspect-session", default=None)
     args = parser.parse_args()
 
     db_path = Path("/srv/horde-ssd/songe-t3114/songe-data/experience.sqlite3")
+    if args.inspect_session:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
+        eids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT exchange_id FROM imported_exchanges WHERE session_id = ? ORDER BY exchange_id ASC LIMIT 10",
+                (args.inspect_session,),
+            )
+        ]
+        ph = ",".join("?" for _ in eids)
+        with parts.snapshot(conn):
+            cache = {}
+            rows = conn.execute(f"SELECT * FROM exchanges WHERE id IN ({ph}) ORDER BY id ASC", eids).fetchall()
+            ex_list = [
+                {c: v for c, v in dict(r).items() if c != "refs"}
+                | {"request": parts.request(conn, r, cache), "response": json.loads(r["response"])}
+                for r in rows
+            ]
+        for i, ex in enumerate(ex_list[:5]):
+            msgs = ex["request"].get("messages") or []
+            print(
+                f"turn {i} eid={ex['id']} roles={[m.get('role') for m in msgs]} "
+                f"kind={kind_of(ex['request'])} complete={ex['complete']} status={ex['status']}",
+                flush=True,
+            )
+        ext = steps.extract(ex_list, public_model="qwen4-35b-a3b")
+        print(f"extracted={len(ext)} / {len(ex_list)}", flush=True)
+        conn.close()
+        return 0
     if args.redact_part_id is not None:
         rw = sqlite3.connect(db_path, timeout=30)
         try:

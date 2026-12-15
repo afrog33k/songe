@@ -542,3 +542,25 @@ def test_redact_partial_pem_header():
     redacted = redact_secrets(sample)
     assert "-----BEGIN PRIVATE KEY" not in redacted
     assert MARK in redacted
+
+
+def test_leading_assistant_turn_does_not_break_prefix_linking(tmp_path: Path):
+    """Sessions starting with an assistant message must drop it rather than poisoning prefix[0]."""
+    archive_dir = tmp_path / "conv-archive"
+    _write_jsonl(
+        archive_dir / "raw" / "room_messages.jsonl",
+        [
+            {"event_id": "r0", "room_id": "room-1", "author": "aeon", "sent_at": "2026-10-01T09:59:00Z", "text": "Leading greeting"},
+            {"event_id": "r1", "room_id": "room-1", "author": "user", "sent_at": "2026-10-01T10:00:00Z", "text": "Real question"},
+            {"event_id": "r2", "room_id": "room-1", "author": "aeon", "sent_at": "2026-10-01T10:00:05Z", "text": "Real answer"},
+            {"event_id": "r3", "room_id": "room-1", "author": "user", "sent_at": "2026-10-01T10:00:10Z", "text": "Actually wrong, fix it."},
+            {"event_id": "r4", "room_id": "room-1", "author": "aeon", "sent_at": "2026-10-01T10:00:15Z", "text": "Fixed."},
+        ],
+    )
+    data_dir = tmp_path / "songe-leading"
+    report = run_import(data_dir=data_dir, sources={"archive": [archive_dir]}, model="qwen4-35b-a3b")
+    assert report.exchanges_written == 2
+    store = Store(data_dir)
+    extracted = steps.extract(store.exchanges(), public_model="qwen4-35b-a3b")
+    assert len(extracted) == 2
+    assert all(st.retired_reason is None for st in extracted)

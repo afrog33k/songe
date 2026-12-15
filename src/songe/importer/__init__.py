@@ -172,11 +172,13 @@ def run_import(
                 prefix: list[dict] = []
                 assistant_turn_idx = 0
                 for ts, turn_model, msg in redacted_turns:
-                    if msg.get("role") == "assistant":
-                        if not prefix:
-                            # Cannot emit an exchange with an empty prompt prefix
-                            prefix.append(msg)
-                            continue
+                    role = msg.get("role")
+                    if not prefix and role != "user":
+                        # Never seed prefix with an unrecorded leading assistant/tool turn;
+                        # Songe's steps.extract() treats any prior assistant turn without a
+                        # recorded exchange as an unlinked history and drops the session.
+                        continue
+                    if role == "assistant":
                         if max_turns_per_session > 0 and assistant_turn_idx >= max_turns_per_session:
                             stats.truncated_sessions += 1
                             break
