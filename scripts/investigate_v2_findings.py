@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import re
@@ -25,58 +26,71 @@ PATTERNS = {
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--only-secret", action="store_true")
+    parser.add_argument("--only-unextracted", action="store_true")
+    args = parser.parse_args()
+    run_secret = not args.only_unextracted
+    run_unextracted = not args.only_secret
+
     db_path = Path("/srv/horde-ssd/songe-t3114/songe-data/experience.sqlite3")
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
 
     # 1. Find the 1 raw secret pattern match in parts (NEVER print the secret value!)
-    print("=== 1. RAW SECRET MATCH AUDIT (NO SECRETS PRINTED) ===")
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(parts)").fetchall()]
-    print("parts columns:", cols)
-    key_col = cols[0]
-    matches_found = 0
-    like_sql = (
-        f"SELECT {key_col}, body FROM parts WHERE "
-        "body LIKE '%PRIVATE KEY%' OR body LIKE '%sk-%' OR body LIKE '%ghp_%' "
-        "OR body LIKE '%gho_%' OR body LIKE '%ghu_%' OR body LIKE '%ghs_%' "
-        "OR body LIKE '%ghr_%' OR body LIKE '%AKIA%' OR body LIKE '%ASIA%' "
-        "OR body LIKE '%xox%' OR body LIKE '%hf_%'"
-    )
-    for row in conn.execute(like_sql):
-        body = row["body"]
-        if not isinstance(body, str):
-            continue
-        for pname, pat in PATTERNS.items():
-            m = pat.search(body)
-            if m:
-                matches_found += 1
-                token_len = len(m.group(0))
-                prefix_hint = m.group(0)[:4] + "..."  # only pattern prefix, never secret
-                redacted_check = pat.search(redact_secrets(body))
-                # Safe non-secret window around match with token masked out
-                start = max(0, m.start() - 60)
-                end = min(len(body), m.end() + 60)
-                masked_ctx = (
-                    body[start : m.start()] + f"<MATCH:{pname}:len={token_len}>" + body[m.end() : end]
-                )
-                print(
-                    json.dumps(
-                        {
-                            "part_key": row[key_col],
-                            "pattern": pname,
-                            "token_len": token_len,
-                            "prefix_hint": prefix_hint,
-                            "still_matches_after_songe_redact": bool(redacted_check),
-                            "masked_context": redact_secrets(masked_ctx),
-                        },
-                        indent=2,
-                        ensure_ascii=False,
+    if run_secret:
+        print("=== 1. RAW SECRET MATCH AUDIT (NO SECRETS PRINTED) ===", flush=True)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(parts)").fetchall()]
+        print("parts columns:", cols, flush=True)
+        key_col = cols[0]
+        matches_found = 0
+        like_sql = (
+            f"SELECT {key_col}, body FROM parts WHERE "
+            "body LIKE '%PRIVATE KEY%' OR body LIKE '%sk-%' OR body LIKE '%ghp_%' "
+            "OR body LIKE '%gho_%' OR body LIKE '%ghu_%' OR body LIKE '%ghs_%' "
+            "OR body LIKE '%ghr_%' OR body LIKE '%AKIA%' OR body LIKE '%ASIA%' "
+            "OR body LIKE '%xox%' OR body LIKE '%hf_%'"
+        )
+        for row in conn.execute(like_sql):
+            body = row["body"]
+            if not isinstance(body, str):
+                continue
+            for pname, pat in PATTERNS.items():
+                m = pat.search(body)
+                if m:
+                    matches_found += 1
+                    token_len = len(m.group(0))
+                    prefix_hint = m.group(0)[:4] + "..."  # only pattern prefix, never secret
+                    redacted_check = pat.search(redact_secrets(body))
+                    # Safe non-secret window around match with token masked out
+                    start = max(0, m.start() - 60)
+                    end = min(len(body), m.end() + 60)
+                    masked_ctx = (
+                        body[start : m.start()] + f"<MATCH:{pname}:len={token_len}>" + body[m.end() : end]
                     )
-                )
-    print(f"Total raw matches in parts: {matches_found}")
+                    print(
+                        json.dumps(
+                            {
+                                "part_key": row[key_col],
+                                "pattern": pname,
+                                "token_len": token_len,
+                                "prefix_hint": prefix_hint,
+                                "still_matches_after_songe_redact": bool(redacted_check),
+                                "masked_context": redact_secrets(masked_ctx),
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+        print(f"Total raw matches in parts: {matches_found}", flush=True)
+
+    if not run_unextracted:
+        conn.close()
+        return 0
 
     # 2. Reproduce exact 70-session sample (seed=42, min=10, max=10, max_turns=80) and classify unextracted
-    print("\n=== 2. UNEXTRACTED EXCHANGES BREAKDOWN (70-SESSION SAMPLE) ===")
+    print("\n=== 2. UNEXTRACTED EXCHANGES BREAKDOWN (70-SESSION SAMPLE) ===", flush=True)
     session_eids: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for r in conn.execute(
         "SELECT source, host, session_id, exchange_id FROM imported_exchanges ORDER BY exchange_id ASC"
