@@ -533,3 +533,12 @@ def test_cli_import_dry_run_json(tmp_path: Path, capsys):
     assert out["dry_run"] is True
     assert out["per_source"]["pi"]["sessions"] == 1
     assert out["per_source"]["pi"]["assistant_turns"] == 1
+
+
+def test_redact_partial_pem_header():
+    from songe.redact import MARK, redact_secrets
+
+    sample = "OLD MATCH: tests/node/session-reply.test.mjs\n-----BEGIN PRIVATE KEY\ntests/node/agent.test.mjs"
+    redacted = redact_secrets(sample)
+    assert "-----BEGIN PRIVATE KEY" not in redacted
+    assert MARK in redacted

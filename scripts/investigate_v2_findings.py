@@ -29,11 +29,28 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--only-secret", action="store_true")
     parser.add_argument("--only-unextracted", action="store_true")
+    parser.add_argument("--redact-part-id", type=int, default=None)
     args = parser.parse_args()
-    run_secret = not args.only_unextracted
-    run_unextracted = not args.only_secret
 
     db_path = Path("/srv/horde-ssd/songe-t3114/songe-data/experience.sqlite3")
+    if args.redact_part_id is not None:
+        rw = sqlite3.connect(db_path, timeout=30)
+        try:
+            row = rw.execute("SELECT body FROM parts WHERE id = ?", (args.redact_part_id,)).fetchone()
+            if row is None:
+                print(f"part_id={args.redact_part_id} not found", flush=True)
+                return 1
+            new_body = redact_secrets(row[0])
+            rw.execute("UPDATE parts SET body = ? WHERE id = ?", (new_body, args.redact_part_id))
+            rw.commit()
+            still = any(p.search(new_body) for p in PATTERNS.values())
+            print(f"Redacted part_id={args.redact_part_id}; still_matches={still}", flush=True)
+        finally:
+            rw.close()
+        return 0
+
+    run_secret = not args.only_unextracted
+    run_unextracted = not args.only_secret
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
 

@@ -21,8 +21,9 @@ TOKENS = [
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
         re.S,
     ),
-    # A PEM header whose end was cut off: everything after it.
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*\Z", re.S),
+    # A PEM header whose end was cut off (even mid-header without closing dashes): everything after it.
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?(?:-*)\Z|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*\Z", re.S),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?"),
     # OpenAI, Anthropic, OpenRouter and most "sk-" style keys.
     re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
     # Stripe-style live/test keys.
