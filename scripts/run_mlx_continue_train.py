@@ -55,6 +55,34 @@ TRAIN_RE = re.compile(
 )
 
 
+def filter_jsonl_by_token_len(
+    in_path: Path,
+    out_path: Path,
+    tokenizer: Any,
+    max_tokens: int,
+) -> tuple[int, int]:
+    """Keep only rows whose exact chat-templated length is <= max_tokens (prevents 0-token NaN)."""
+    kept = 0
+    dropped = 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with in_path.open("r", encoding="utf-8") as fin, out_path.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            msgs = rec.get("messages") or []
+            if len(msgs) < 2 or msgs[-1].get("role") != "assistant":
+                dropped += 1
+                continue
+            toks = tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=False)
+            if len(toks) <= max_tokens:
+                fout.write(line)
+                kept += 1
+            else:
+                dropped += 1
+    return kept, dropped
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Continue-train harness-hub Qwen4 LoRA on MLX")
     p.add_argument("--harness", required=True)
@@ -72,13 +100,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--val-batches", type=int, default=-1)
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N consecutive non-improving evals (0=off)")
+    p.add_argument("--resume-file", type=Path, default=None, help="Explicit adapter safetensors file to resume from")
+    p.add_argument("--strict-filter-tokens", action="store_true", help="Exact-tokenizer filter rows > max_seq_length-64")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
     init_cfg_path = args.init_adapter / "adapter_config.json"
-    init_weights = args.init_adapter / "adapters.safetensors"
+    init_weights = args.resume_file if args.resume_file else (args.init_adapter / "adapters.safetensors")
     if not init_cfg_path.exists() or not init_weights.exists():
-        raise FileNotFoundError(f"Missing init adapter files under {args.init_adapter}")
+        raise FileNotFoundError(f"Missing init adapter files under {args.init_adapter} / {init_weights}")
+
+    data_dir = args.data
+    if args.strict_filter_tokens:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(args.model), trust_remote_code=True)
+        filtered_dir = args.out_dir / "filtered_data"
+        cap = max(256, args.max_seq_length - 64)
+        k_tr, d_tr = filter_jsonl_by_token_len(args.data / "train.jsonl", filtered_dir / "train.jsonl", tok, cap)
+        k_va, d_va = filter_jsonl_by_token_len(args.data / "valid.jsonl", filtered_dir / "valid.jsonl", tok, cap)
+        print(f"[strict-filter <= {cap} tok] train: kept={k_tr} dropped={d_tr} | valid: kept={k_va} dropped={d_va}", flush=True)
+        data_dir = filtered_dir
 
     init_cfg = json.loads(init_cfg_path.read_text(encoding="utf-8"))
     lora_params = init_cfg.get("lora_parameters") or {}
@@ -89,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     train_cfg = {
         "model": str(args.model),
         "train": True,
-        "data": str(args.data),
+        "data": str(data_dir),
         "fine_tune_type": init_cfg.get("fine_tune_type", "lora"),
         "optimizer": "adamw",
         "mask_prompt": True,
@@ -143,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             logf.write(line)
             logf.flush()
+            if re.search(r"\bnan\b", line.lower()):
+                print("\n[nan-guard] Detected NaN in training/eval output; aborting immediately (L7/L9).", flush=True)
+                proc.terminate()
+                break
             mv = VAL_RE.search(line)
             if mv:
                 it = int(mv.group(1) or mv.group(4))
