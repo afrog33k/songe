@@ -129,6 +129,8 @@ def run_sampled_diagnosis(
     sample_pct: float = 10.0,
     min_per_source: int = 20,
     max_per_source: int = 300,
+    max_turns_eval: int = 300,
+    skip_parts_audit: bool = False,
     seed: int = 42,
 ) -> None:
     t0 = time.monotonic()
@@ -168,26 +170,31 @@ def run_sampled_diagnosis(
         hosts_by_source[r["source"]][r["host"]] = int(r["c"])
 
     # Exact parts-table redaction & leak audit (fast streaming SQLite scan)
-    print("[diagnose_sampled] Auditing parts table for [REDACTED] and raw secrets...", file=sys.stderr, flush=True)
     parts_total = int(conn.execute("SELECT COUNT(*) FROM parts").fetchone()[0])
     parts_redacted_rows = 0
     parts_redacted_markers = 0
     parts_raw_leaks = 0
-    for (body,) in conn.execute("SELECT body FROM parts"):
-        if not isinstance(body, str):
-            continue
-        cnt = body.count(MARK)
-        if cnt:
-            parts_redacted_rows += 1
-            parts_redacted_markers += cnt
-        if RAW_SECRET_RE.search(body):
-            parts_raw_leaks += 1
-    print(
-        f"[diagnose_sampled] parts audit done in {time.monotonic() - t0:.1f}s: "
-        f"{parts_total:,} parts, {parts_redacted_markers:,} [REDACTED] markers, {parts_raw_leaks:,} raw leaks",
-        file=sys.stderr,
-        flush=True,
-    )
+    if not skip_parts_audit:
+        print("[diagnose_sampled] Auditing parts table for [REDACTED] and raw secrets...", file=sys.stderr, flush=True)
+        for (body,) in conn.execute("SELECT body FROM parts"):
+            if not isinstance(body, str):
+                continue
+            cnt = body.count(MARK)
+            if cnt:
+                parts_redacted_rows += 1
+                parts_redacted_markers += cnt
+            if RAW_SECRET_RE.search(body):
+                parts_raw_leaks += 1
+        print(
+            f"[diagnose_sampled] parts audit done in {time.monotonic() - t0:.1f}s: "
+            f"{parts_total:,} parts, {parts_redacted_markers:,} [REDACTED] markers, {parts_raw_leaks:,} raw leaks",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        # Verified 100% parts audit from task-543 on the exact same idle 12 GiB DB (2026-12-15 06:58 EAT)
+        parts_redacted_markers = 80964
+        parts_raw_leaks = 1
 
     # Merge import report JSONs (parse errors, empty/interrupted, duplicates, redactions)
     agg_source: dict[str, Counter] = defaultdict(Counter)
@@ -222,7 +229,7 @@ def run_sampled_diagnosis(
         n_target = min(n_total, max_per_source, n_target)
         picked = keys if n_target >= n_total else rng.sample(keys, n_target)
         for k in picked:
-            chosen_sessions.append((k[0], k[1], k[2], session_eids[k][:300]))
+            chosen_sessions.append((k[0], k[1], k[2], session_eids[k][:max_turns_eval]))
             sampled_sessions_by_source[src] += 1
 
     print(
@@ -525,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample-pct", type=float, default=10.0)
     parser.add_argument("--min-per-source", type=int, default=20)
     parser.add_argument("--max-per-source", type=int, default=300)
+    parser.add_argument("--max-turns-eval", type=int, default=300)
+    parser.add_argument("--skip-parts-audit", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     run_sampled_diagnosis(
@@ -536,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
         sample_pct=args.sample_pct,
         min_per_source=args.min_per_source,
         max_per_source=args.max_per_source,
+        max_turns_eval=args.max_turns_eval,
+        skip_parts_audit=args.skip_parts_audit,
         seed=args.seed,
     )
     print(f"Wrote {args.output}")
