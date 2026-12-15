@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -70,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--steps-per-eval", type=int, default=25)
     p.add_argument("--val-batches", type=int, default=-1)
     p.add_argument("--save-every", type=int, default=50)
+    p.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N consecutive non-improving evals (0=off)")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -122,6 +124,10 @@ def main(argv: list[str] | None = None) -> int:
     val_points: list[dict[str, Any]] = []
     train_points: list[dict[str, Any]] = []
     peak_mem_gb = 0.0
+    best_val_loss = float("inf")
+    best_val_iter: int | None = None
+    no_improve_evals = 0
+    early_stopped = False
 
     with log_path.open("w", encoding="utf-8") as logf:
         proc = subprocess.Popen(
@@ -143,7 +149,31 @@ def main(argv: list[str] | None = None) -> int:
                 vl_s = mv.group(2) or mv.group(5)
                 vs = float(mv.group(3) or mv.group(6))
                 if vl_s != "nan":
-                    val_points.append({"iter": it, "val_loss": float(vl_s), "val_s": vs})
+                    vl = float(vl_s)
+                    val_points.append({"iter": it, "val_loss": vl, "val_s": vs})
+                    if vl < best_val_loss:
+                        best_val_loss = vl
+                        best_val_iter = it
+                        no_improve_evals = 0
+                        # Snapshot latest saved adapter as best_adapters.safetensors if present
+                        ckpt = args.out_dir / f"{it:07d}_adapters.safetensors"
+                        if ckpt.exists():
+                            shutil.copy2(ckpt, args.out_dir / "best_adapters.safetensors")
+                    else:
+                        no_improve_evals += 1
+                        if args.early_stop_patience > 0 and no_improve_evals >= args.early_stop_patience:
+                            early_stopped = True
+                            print(
+                                f"\n[early-stop] No val_loss improvement for {no_improve_evals} evals "
+                                f"(best={best_val_loss:.4f} at iter {best_val_iter}); stopping cleanly.",
+                                flush=True,
+                            )
+                            proc.terminate()
+                            break
+            if "save " in line and best_val_iter is not None:
+                ckpt = args.out_dir / f"{best_val_iter:07d}_adapters.safetensors"
+                if ckpt.exists():
+                    shutil.copy2(ckpt, args.out_dir / "best_adapters.safetensors")
             mt = TRAIN_RE.search(line)
             if mt:
                 if mt.group(1):
@@ -192,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
         "val_loss_start": val_start,
         "val_loss_end": val_end,
         "val_loss_best": val_best,
+        "best_val_iter": best_val_iter,
+        "early_stopped": early_stopped,
         "val_loss_delta": round(val_end - val_start, 4) if (val_start is not None and val_end is not None) else None,
         "avg_train_tok_per_s": avg_tok_s,
         "peak_mem_gb": peak_mem_gb,
