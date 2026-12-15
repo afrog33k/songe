@@ -36,7 +36,12 @@ def tag_messages(messages: list[dict[str, Any]], source: str) -> tuple[str, list
     return harness, out
 
 
-def build_datasets(shards_dir: Path, out_dir: Path, seed: int = 42) -> dict[str, Any]:
+def build_datasets(
+    shards_dir: Path,
+    out_dir: Path,
+    seed: int = 42,
+    harness_filter: str | None = None,
+) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     by_harness_dir = out_dir / "valid_by_harness"
     by_harness_dir.mkdir(parents=True, exist_ok=True)
@@ -59,6 +64,11 @@ def build_datasets(shards_dir: Path, out_dir: Path, seed: int = 42) -> dict[str,
             item["weight"] = 3
             records.append(item)
             hindsight_added += 1
+
+    if harness_filter:
+        records = [
+            r for r in records if HARNESS_TAG_MAP.get(r.get("source", "chat"), r.get("source", "chat")) == harness_filter
+        ]
 
     # 95/5 split by original conversation (never split a conversation across train & valid)
     rng = random.Random(seed)
@@ -223,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ds.add_argument("--shards-dir", type=Path, required=True)
     p_ds.add_argument("--out-dir", type=Path, required=True)
     p_ds.add_argument("--seed", type=int, default=42)
+    p_ds.add_argument("--harness", default=None, help="Optional harness filter (e.g. omp, codex, pi, opencode)")
 
     p_conv = sub.add_parser("to-peft")
     p_conv.add_argument("--mlx-dir", type=Path, required=True)
@@ -237,7 +248,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "dataset":
-        print(json.dumps(build_datasets(args.shards_dir, args.out_dir, seed=args.seed), indent=2))
+        print(
+            json.dumps(
+                build_datasets(args.shards_dir, args.out_dir, seed=args.seed, harness_filter=args.harness),
+                indent=2,
+            )
+        )
     elif args.cmd == "to-peft":
         print(
             json.dumps(
