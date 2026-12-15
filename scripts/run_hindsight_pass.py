@@ -39,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--metrics-out", type=Path, default=Path("/srv/horde-ssd/songe-t3114/v1-shards/hindsight_metrics.json"))
     parser.add_argument("--max-items", type=int, default=200)
     parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--source", default=None, help="Optional comma-separated source filter (e.g. omp)")
     args = parser.parse_args(argv)
 
     model_info = verify_target_model(args.base_url)
@@ -50,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
         for line in args.queue.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    if args.source:
+        allowed = {s.strip() for s in args.source.split(",") if s.strip()}
+        items = [r for r in items if r.get("source") in allowed]
     # Strictly conversation-ordered for maximum KV/prefix cache reuse
     items.sort(key=lambda r: (r["conversation"], r["turn_pos"]))
     items = items[: args.max_items]
