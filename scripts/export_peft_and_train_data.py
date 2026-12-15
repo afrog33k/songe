@@ -130,17 +130,19 @@ def convert_mlx_to_peft(
     target_modules: set[str] = set()
 
     for key, arr in tensors.items():
-        # MLX keys look like: model.layers.0.self_attn.q_proj.lora_a (shape [in, r])
-        # PEFT keys look like: base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight (shape [r, in])
+        # MLX keys: model.layers.11.self_attn.q_proj.lora_a (shape [in, r])
+        # PEFT keys (Qwen4-35B-A3B): base_model.model.model.language_model.layers.11.self_attn.q_proj.lora_A.weight (shape [r, in])
         if key.endswith(".lora_a"):
             stem = key[: -len(".lora_a")]
             target_modules.add(stem.split(".")[-1])
-            peft_key = f"base_model.model.{stem}.lora_A.weight"
+            peft_stem = stem.replace("model.layers.", "model.language_model.layers.", 1)
+            peft_key = f"base_model.model.{peft_stem}.lora_A.weight"
             peft_tensors[peft_key] = arr.T.copy()
         elif key.endswith(".lora_b"):
             stem = key[: -len(".lora_b")]
             target_modules.add(stem.split(".")[-1])
-            peft_key = f"base_model.model.{stem}.lora_B.weight"
+            peft_stem = stem.replace("model.layers.", "model.language_model.layers.", 1)
+            peft_key = f"base_model.model.{peft_stem}.lora_B.weight"
             peft_tensors[peft_key] = arr.T.copy()
         else:
             peft_tensors[key] = arr
@@ -164,8 +166,57 @@ def convert_mlx_to_peft(
     return peft_config
 
 
+def convert_peft_to_mlx(peft_dir: Path, mlx_out_dir: Path) -> dict[str, Any]:
+    """Convert a PEFT harness-hub Qwen4-35B-A3B adapter into MLX adapters.safetensors + adapter_config.json."""
+    from safetensors.numpy import load_file, save_file
+
+    mlx_out_dir.mkdir(parents=True, exist_ok=True)
+    src_file = peft_dir / "adapter_model.safetensors"
+    if not src_file.exists():
+        raise FileNotFoundError(f"Missing PEFT adapter weights at {src_file}")
+
+    peft_cfg = json.loads((peft_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    r = int(peft_cfg.get("r", 32))
+    alpha = float(peft_cfg.get("lora_alpha", 64.0))
+    scale = round(alpha / max(1, r), 6)
+
+    tensors = load_file(str(src_file))
+    mlx_tensors: dict[str, Any] = {}
+    keys_set: set[str] = set()
+    for key, arr in tensors.items():
+        clean = key
+        if clean.startswith("base_model.model."):
+            clean = clean[len("base_model.model.") :]
+        clean = clean.replace("model.language_model.layers.", "model.layers.", 1)
+        if clean.endswith(".lora_A.weight"):
+            stem = clean[: -len(".lora_A.weight")]
+            keys_set.add(".".join(stem.split(".")[-2:]))
+            mlx_tensors[f"{stem}.lora_a"] = arr.T.copy()
+        elif clean.endswith(".lora_B.weight"):
+            stem = clean[: -len(".lora_B.weight")]
+            keys_set.add(".".join(stem.split(".")[-2:]))
+            mlx_tensors[f"{stem}.lora_b"] = arr.T.copy()
+        else:
+            mlx_tensors[clean] = arr
+
+    save_file(mlx_tensors, str(mlx_out_dir / "adapters.safetensors"))
+    mlx_cfg = {
+        "fine_tune_type": "lora",
+        "num_layers": -1,
+        "lora_parameters": {
+            "rank": r,
+            "dropout": float(peft_cfg.get("lora_dropout", 0.0)),
+            "scale": scale,
+            "keys": sorted(keys_set),
+        },
+        "source_peft_dir": str(peft_dir),
+    }
+    (mlx_out_dir / "adapter_config.json").write_text(json.dumps(mlx_cfg, indent=2), encoding="utf-8")
+    return mlx_cfg
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build harness-tagged LoRA dataset & export PEFT adapter")
+    parser = argparse.ArgumentParser(description="Build harness-tagged LoRA dataset & convert PEFT <-> MLX")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ds = sub.add_parser("dataset")
@@ -177,8 +228,12 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--mlx-dir", type=Path, required=True)
     p_conv.add_argument("--peft-dir", type=Path, required=True)
     p_conv.add_argument("--base-model", default="Qwen/Qwen4-35B-A3B")
-    p_conv.add_argument("--rank", type=int, default=16)
-    p_conv.add_argument("--alpha", type=float, default=32.0)
+    p_conv.add_argument("--rank", type=int, default=32)
+    p_conv.add_argument("--alpha", type=float, default=64.0)
+
+    p_from = sub.add_parser("from-peft")
+    p_from.add_argument("--peft-dir", type=Path, required=True)
+    p_from.add_argument("--mlx-dir", type=Path, required=True)
 
     args = parser.parse_args(argv)
     if args.cmd == "dataset":
@@ -192,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+    elif args.cmd == "from-peft":
+        print(json.dumps(convert_peft_to_mlx(args.peft_dir, args.mlx_dir), indent=2))
     return 0
 
 
