@@ -187,9 +187,7 @@ def main() -> int:
                             reasons_by_source[src]["duplicate_step_digest"] += 1
                         else:
                             reasons_by_source[src]["other"] += 1
-
-    for src in sorted(total_by_source):
-        print(f"{src} (sampled={total_by_source[src]}): {dict(reasons_by_source[src])}")
+        print(f"{src} (sampled={total_by_source[src]}): {dict(reasons_by_source[src])}", flush=True)
 
     conn.close()
     return 0
