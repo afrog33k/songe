@@ -284,6 +284,48 @@ def convert_peft_to_mlx(peft_dir: Path, mlx_out_dir: Path) -> dict[str, Any]:
     return mlx_cfg
 
 
+def convert_messages_to_pmetal_pr(
+    in_jsonl: Path,
+    out_jsonl: Path,
+) -> dict[str, Any]:
+    """Convert OpenAI messages JSONL to PMetal prompt/response JSONL using Qwen chat markers.
+
+    Guarantees non-empty assistant response tokens for response-only loss masking
+    (`--prompt-column prompt --response-column response`) without Jinja {% generation %} errors.
+    """
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    skipped = 0
+    with in_jsonl.open("r", encoding="utf-8") as fin, out_jsonl.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            msgs = rec.get("messages") or []
+            if len(msgs) < 2 or msgs[-1].get("role") != "assistant":
+                skipped += 1
+                continue
+            resp = str(msgs[-1].get("content") or "").strip()
+            if not resp:
+                skipped += 1
+                continue
+            prompt_parts: list[str] = []
+            for m in msgs[:-1]:
+                role = m.get("role", "user")
+                content = str(m.get("content") or "")
+                prompt_parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            prompt_parts.append("<|im_start|>assistant\n")
+            fout.write(
+                json.dumps(
+                    {"prompt": "".join(prompt_parts), "response": f"{resp}<|im_end|>\n"},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            written += 1
+    return {"in": str(in_jsonl), "out": str(out_jsonl), "written": written, "skipped": skipped}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build harness-tagged LoRA dataset & convert PEFT <-> MLX")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -311,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     p_from.add_argument("--peft-dir", type=Path, required=True)
     p_from.add_argument("--mlx-dir", type=Path, required=True)
 
+    p_pm = sub.add_parser("to-pmetal")
+    p_pm.add_argument("--in-jsonl", type=Path, required=True)
+    p_pm.add_argument("--out-jsonl", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.cmd == "dataset":
         print(
@@ -336,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "from-peft":
         print(json.dumps(convert_peft_to_mlx(args.peft_dir, args.mlx_dir), indent=2))
+    elif args.cmd == "to-pmetal":
+        print(json.dumps(convert_messages_to_pmetal_pr(args.in_jsonl, args.out_jsonl), indent=2))
     return 0
 
 
