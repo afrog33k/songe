@@ -75,6 +75,8 @@ def filter_jsonl_by_token_len(
                 dropped += 1
                 continue
             toks = tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=False)
+            if isinstance(toks, dict) or hasattr(toks, "input_ids"):
+                toks = toks["input_ids"]
             if len(toks) <= max_tokens:
                 fout.write(line)
                 kept += 1
