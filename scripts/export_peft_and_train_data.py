@@ -36,11 +36,65 @@ def tag_messages(messages: list[dict[str, Any]], source: str) -> tuple[str, list
     return harness, out
 
 
+def fit_messages_tail(messages: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]] | None:
+    """Keep system message + most recent turns (always preserving final assistant turn) within max_chars."""
+    if max_chars <= 0:
+        return messages
+    if not messages or messages[-1].get("role") != "assistant":
+        return None
+    sys_msg: list[dict[str, Any]] = []
+    rest = messages
+    if messages[0].get("role") == "system":
+        s = dict(messages[0])
+        sc = str(s.get("content") or "")
+        if len(sc) > max_chars // 4:
+            s["content"] = sc[: max_chars // 4]
+        sys_msg = [s]
+        rest = messages[1:]
+
+    budget = max_chars - sum(len(str(m.get("content") or "")) for m in sys_msg)
+    if budget < 256 or not rest:
+        return None
+
+    # Always keep the final assistant message (truncate only if absurdly huge)
+    final_asst = dict(rest[-1])
+    ac = str(final_asst.get("content") or "")
+    if not ac.strip():
+        return None
+    if len(ac) > budget // 2:
+        final_asst["content"] = ac[: budget // 2]
+    kept_rev = [final_asst]
+    used = len(str(final_asst.get("content") or ""))
+
+    for m in reversed(rest[:-1]):
+        mc = str(m.get("content") or "")
+        rem = budget - used
+        if rem < 128:
+            break
+        if len(mc) <= rem:
+            kept_rev.append(dict(m))
+            used += len(mc)
+        elif len(kept_rev) == 1:
+            # Ensure at least one prompt turn precedes the assistant completion
+            m2 = dict(m)
+            m2["content"] = mc[-rem:]
+            kept_rev.append(m2)
+            used += rem
+            break
+        else:
+            break
+
+    if len(kept_rev) < 2:
+        return None
+    return sys_msg + list(reversed(kept_rev))
+
+
 def build_datasets(
     shards_dir: Path,
     out_dir: Path,
     seed: int = 42,
     harness_filter: str | None = None,
+    max_chars: int = 0,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     by_harness_dir = out_dir / "valid_by_harness"
@@ -86,6 +140,11 @@ def build_datasets(
     ):
         for rec in records:
             harness, tagged = tag_messages(rec["messages"], rec.get("source", "chat"))
+            if max_chars > 0:
+                fitted = fit_messages_tail(tagged, max_chars)
+                if fitted is None:
+                    continue
+                tagged = fitted
             line = json.dumps({"messages": tagged}, ensure_ascii=False) + "\n"
             if rec["conversation"] in val_convs:
                 f_va.write(line)
@@ -234,6 +293,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ds.add_argument("--out-dir", type=Path, required=True)
     p_ds.add_argument("--seed", type=int, default=42)
     p_ds.add_argument("--harness", default=None, help="Optional harness filter (e.g. omp, codex, pi, opencode)")
+    p_ds.add_argument(
+        "--max-chars",
+        type=int,
+        default=0,
+        help="Optional tail-preserving char budget per example (keeps system + recent context + full assistant turn)",
+    )
 
     p_conv = sub.add_parser("to-peft")
     p_conv.add_argument("--mlx-dir", type=Path, required=True)
@@ -250,7 +315,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dataset":
         print(
             json.dumps(
-                build_datasets(args.shards_dir, args.out_dir, seed=args.seed, harness_filter=args.harness),
+                build_datasets(
+                    args.shards_dir,
+                    args.out_dir,
+                    seed=args.seed,
+                    harness_filter=args.harness,
+                    max_chars=args.max_chars,
+                ),
                 indent=2,
             )
         )

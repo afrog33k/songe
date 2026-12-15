@@ -45,9 +45,12 @@ def build_yaml(cfg: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-VAL_RE = re.compile(r"Iter\s+(\d+):\s+Val loss\s+([0-9.]+),\s+Val took\s+([0-9.]+)s")
+VAL_RE = re.compile(
+    r"(?:Iter\s+(\d+):\s+Val loss\s+([0-9.]+|nan),\s+Val took\s+([0-9.]+)s|^\s*(\d+)\s+val\s+([0-9.]+|nan)\s+([0-9.]+)s)"
+)
 TRAIN_RE = re.compile(
-    r"Iter\s+(\d+):\s+Train loss\s+([0-9.]+),.*?Tokens/sec\s+([0-9.]+),.*?Peak mem\s+([0-9.]+)\s+GB"
+    r"(?:Iter\s+(\d+):\s+Train loss\s+([0-9.]+),.*?Tokens/sec\s+([0-9.]+),.*?Peak mem\s+([0-9.]+)\s+GB"
+    r"|^\s*(\d+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9,]+))"
 )
 
 
@@ -136,21 +139,33 @@ def main(argv: list[str] | None = None) -> int:
             logf.flush()
             mv = VAL_RE.search(line)
             if mv:
-                val_points.append(
-                    {"iter": int(mv.group(1)), "val_loss": float(mv.group(2)), "val_s": float(mv.group(3))}
-                )
+                it = int(mv.group(1) or mv.group(4))
+                vl_s = mv.group(2) or mv.group(5)
+                vs = float(mv.group(3) or mv.group(6))
+                if vl_s != "nan":
+                    val_points.append({"iter": it, "val_loss": float(vl_s), "val_s": vs})
             mt = TRAIN_RE.search(line)
             if mt:
-                mem = float(mt.group(4))
-                peak_mem_gb = max(peak_mem_gb, mem)
-                train_points.append(
-                    {
-                        "iter": int(mt.group(1)),
-                        "train_loss": float(mt.group(2)),
-                        "tok_per_s": float(mt.group(3)),
-                        "peak_mem_gb": mem,
-                    }
-                )
+                if mt.group(1):
+                    mem = float(mt.group(4))
+                    peak_mem_gb = max(peak_mem_gb, mem)
+                    train_points.append(
+                        {
+                            "iter": int(mt.group(1)),
+                            "train_loss": float(mt.group(2)),
+                            "tok_per_s": float(mt.group(3)),
+                            "peak_mem_gb": mem,
+                        }
+                    )
+                else:
+                    train_points.append(
+                        {
+                            "iter": int(mt.group(5)),
+                            "train_loss": float(mt.group(6)),
+                            "tok_per_s": float(mt.group(7)),
+                            "peak_mem_gb": 0.0,
+                        }
+                    )
         rc = proc.wait()
 
     elapsed_s = round(time.monotonic() - t0, 2)
